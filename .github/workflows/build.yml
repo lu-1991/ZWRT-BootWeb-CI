@@ -1,0 +1,752 @@
+name: Build ZWRT-BootWeb Firmware
+
+# ZWRT-BootWeb-CI 云编译仓库：在 ZWRT-CI 基础上为 lu-1991/BootWeb 引导器适配固件；
+# 只保存配置、脚本与工作流；编译时从云端拉取 fxfall/ZWRT 上游源码，
+# 再由 scripts/bootweb-adapt.py 把分区布局/镜像规则/升级脚本改成 BootWeb 版本。
+# 流程参考 lu-1991/rtl9617c-openwrt-CI 与 qwe-qaq/Actions-OpenWrt-AN758X：
+# /workdir 拉取源码，缓存 host/tool 与 dl，工具链编完立即存缓存，
+# 失败聚合并保留日志，固件按机型滚动发布 Release。
+env:
+  BUILD_ROOT: /workdir
+  CACHE_ROOT: /workdir/openwrt
+  REPO_URL: https://github.com/fxfall/ZWRT.git
+  UPSTREAM_REF_INPUT: ${{ inputs.upstream_ref || '' }}
+  TZ: Asia/Shanghai
+  IGNORE_CACHE: ${{ inputs.ignore_cache || 'false' }}
+  UPLOAD_RELEASE: ${{ inputs.upload_release || 'true' }}
+  PRUNE_RELEASE: ${{ inputs.prune_release || 'true' }}
+  ENABLE_FWUPDATE: ${{ inputs.fwupdate || 'false' }}
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "机型单选（all=全部；若下方勾选了机型，以勾选为准）"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - zte_g7615av5
+          - star_sg350h
+          - zte_g7615
+          - zte_f7005mv3
+          - zte_f7005tv3
+          - zte_f7015tv3
+          - zte_f7015uv3b
+          - zte_f7615uv3b
+          - zte_g7615v2
+          - zte_g7715v5
+          - cmdc_hx5-9salite
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+      # 多选机型：勾选任意一项即按勾选列表构建（忽略上面的 device 单选）；
+      # 一个都不勾时回退到 device。最多并发 8 个；每个任务使用独立 runner，
+      # 公开仓库并发额度足够，调高后全量编译的轮次从 5 轮降到 2 轮。
+      sel_zte_zxslc_sr1010:
+        description: "☑ ZTE ZXSLC SR1010"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_zxslc_sr1010_max:
+        description: "☑ ZTE ZXSLC SR1010 Max"
+        required: false
+        default: false
+        type: boolean
+      sel_star_sg350h:
+        description: "☑ STAR SG350H"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7005mv3:
+        description: "☑ ZTE ZXHN F7005MV3"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7005tv3:
+        description: "☑ ZTE ZXHN F7005TV3"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7015tv3:
+        description: "☑ ZTE ZXHN F7015TV3"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7015uv3b:
+        description: "☑ ZTE ZXHN F7015UV3b"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7615uv3b:
+        description: "☑ ZTE ZXHN F7615UV3b"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7615:
+        description: "☑ ZTE ZXHN G7615"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7615av5:
+        description: "☑ ZTE ZXHN G7615AV5"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7615v2:
+        description: "☑ ZTE ZXHN G7615V2"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7715v5:
+        description: "☑ ZTE ZXHN G7715V5"
+        required: false
+        default: false
+        type: boolean
+      sel_cmdc_hx5_9salite:
+        description: "☑ CMDC HX5-9saLite"
+        required: false
+        default: false
+        type: boolean
+      sel_skyworth_sk_d840n:
+        description: "☑ Skyworth SK-D840N"
+        required: false
+        default: false
+        type: boolean
+      sel_skyworth_sk_d849n_cu:
+        description: "☑ Skyworth SK-D849N CU"
+        required: false
+        default: false
+        type: boolean
+      upstream_ref:
+        description: "上游分支"
+        required: false
+        default: next
+        type: choice
+        options:
+          - master
+          - next
+      plugins:
+        description: "可选插件（拉到 package/custom；需在 config 里 =y 才会编译）"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - common
+          - all
+      scope:
+        description: "构建范围（toolchain-only 仅预热缓存）"
+        required: true
+        default: firmware
+        type: choice
+        options:
+          - firmware
+          - toolchain-only
+      ignore_cache:
+        description: "忽略缓存强制重编"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      upload_release:
+        description: "固件发布到 Release"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      prune_release:
+        description: "上传前清理 Release 中的旧固件（保留本次产物）"
+        required: false
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+      fwupdate:
+        description: "编译 Web 固件更新插件（指向本仓库 Release，默认关闭）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+  schedule:
+    - cron: "0 18 * * 0"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: zwrt-bw-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve device matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: Resolve matrix
+        id: set
+        env:
+          SELECTED: ${{ inputs.device || 'all' }}
+          INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          ALL='[
+            {"key":"zte_zxslc-sr1010","name":"ZTE ZXSLC SR1010","profile":"zte_zxslc-sr1010"},
+            {"key":"zte_zxslc-sr1010-max","name":"ZTE ZXSLC SR1010 Max","profile":"zte_zxslc-sr1010-max"},
+            {"key":"star_sg350h","name":"STAR SG350H","profile":"star_sg350h"},
+            {"key":"zte_f7005mv3","name":"ZTE ZXHN F7005MV3","profile":"zte_f7005mv3"},
+            {"key":"zte_f7005tv3","name":"ZTE ZXHN F7005TV3","profile":"zte_f7005tv3"},
+            {"key":"zte_f7015tv3","name":"ZTE ZXHN F7015TV3","profile":"zte_f7015tv3"},
+            {"key":"zte_f7015uv3b","name":"ZTE ZXHN F7015UV3b","profile":"zte_f7015uv3b"},
+            {"key":"zte_f7615uv3b","name":"ZTE ZXHN F7615UV3b","profile":"zte_f7615uv3b"},
+            {"key":"zte_g7615","name":"ZTE ZXHN G7615","profile":"zte_g7615"},
+            {"key":"zte_g7615av5","name":"ZTE ZXHN G7615AV5","profile":"zte_g7615av5"},
+            {"key":"zte_g7615v2","name":"ZTE ZXHN G7615V2","profile":"zte_g7615v2"},
+            {"key":"zte_g7715v5","name":"ZTE ZXHN G7715V5","profile":"zte_g7715v5"},
+            {"key":"cmdc_hx5-9salite","name":"CMDC HX5-9saLite","profile":"cmdc_hx5-9salite"},
+            {"key":"skyworth_sk-d840n","name":"Skyworth SK-D840N","profile":"skyworth_sk-d840n"},
+            {"key":"skyworth_sk-d849n-cu","name":"Skyworth SK-D849N CU","profile":"skyworth_sk-d849n-cu"}
+          ]'
+          # 勾选框（sel_*）优先：勾了任意一个就只编译勾中的机型；
+          # 一个都没勾才回退到 device 单选（定时任务无 inputs，走 all）。
+          CHECKED=$(echo "${INPUTS_JSON:-{}}" | jq -r '
+            [ to_entries[]
+              | select(.key | startswith("sel_"))
+              | select(.value == true or .value == "true")
+              | .key | sub("^sel_"; "")
+            ] | join(",")
+          ' 2>/dev/null || true)
+          if [ -n "$CHECKED" ]; then
+            MATRIX=$(echo "$ALL" | jq -c --arg csv "$CHECKED" \
+              '{include: [.[] | (.key | gsub("-"; "_")) as $k
+                | select(($csv | split(",") | index($k)) != null)]}')
+            echo "勾选机型: ${CHECKED}"
+          else
+            MATRIX=$(echo "$ALL" | jq -c --arg d "$SELECTED" \
+              '{include: [.[] | select($d == "all" or .key == $d)]}')
+            echo "单选机型: ${SELECTED}"
+          fi
+          if [ "$(echo "$MATRIX" | jq -r '.include | length')" -eq 0 ]; then
+            echo "::error::未匹配到机型（勾选=${CHECKED:-无}，单选=$SELECTED）"
+            exit 1
+          fi
+          # 只让第一个矩阵任务写共享缓存（toolchain / ccache），避免多个任务
+          # 同时保存同一个 cache key 产生冲突；其余任务只读缓存。
+          MATRIX=$(echo "$MATRIX" | jq -c '.include[0].cache_writer = true')
+          echo "matrix=${MATRIX}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Resolve source and ref
+        run: |
+          set -euo pipefail
+          REF="${UPSTREAM_REF_INPUT}"
+          if [ -z "$REF" ] || [ "$REF" = "auto" ]; then REF="next"; fi
+          echo "UPSTREAM_REF=${REF}" >> "$GITHUB_ENV"
+          echo "BUILD_SCOPE=${{ inputs.scope || 'firmware' }}" >> "$GITHUB_ENV"
+          echo "源码: ${REPO_URL} @ ${REF}"
+
+      - name: Free disk, swap and dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/lib/jvm 2>/dev/null || true
+          sudo docker image prune --all --force 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /swapfile
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile && sudo swapon /swapfile
+          sudo -E apt-get -yqq update
+          # 只安装编译依赖；不再 purge firefox/snapd、autoremove 或 clean，
+          # 这些步骤每次白白占用约 2~3 分钟且不影响构建环境。
+          sudo -E apt-get -yqq install --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib lib32gcc-s1 libc6-dev-i386 libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm \
+            lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch perl pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools python3-setuptools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd file
+          sudo -E timedatectl set-timezone "$TZ" 2>/dev/null || true
+          echo "磁盘:"; df -hT
+          echo "内存:"; free -h
+
+      - name: Clone upstream source
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$BUILD_ROOT"
+          sudo chown "$USER":"$USER" "$BUILD_ROOT"
+          cd "$BUILD_ROOT"
+          git clone "$REPO_URL" -b "$UPSTREAM_REF" --single-branch --depth=1 openwrt
+          ln -sfn "$BUILD_ROOT/openwrt" "$GITHUB_WORKSPACE/openwrt"
+          cd openwrt
+          mkdir -p .ccache staging_dir dl
+          echo "上游提交: $(git rev-parse --short HEAD)"
+
+      - name: Compute cache keys
+        id: cache-key
+        run: |
+          set -euo pipefail
+          cd "$CACHE_ROOT"
+          SAFE_REF=$(printf '%s' "$UPSTREAM_REF" | tr -c 'A-Za-z0-9._-' '-')
+          COMMIT=$(git rev-parse --short HEAD)
+          RUN_ID="${GITHUB_RUN_ID:-$(date +%s)}"
+          RUN_ATTEMPT="${GITHUB_RUN_ATTEMPT:-1}"
+          # toolchain 缓存只在冷启动时写一次；ccache 每次运行用独立 key 追加保存，
+          # 下次通过 restore-keys 前缀恢复最新一份（旧版本只在工具链冷编时保存，
+          # 导致命中缓存后 toolchain 步骤被跳过、ccache 永远不更新）。
+          echo "tool-key=zwrt-tool-${SAFE_REF}-${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "tool-restore=zwrt-tool-${SAFE_REF}-" >> "$GITHUB_OUTPUT"
+          echo "ccache-key=zwrt-ccache-${SAFE_REF}-${RUN_ID}-a${RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "ccache-restore=zwrt-ccache-${SAFE_REF}-" >> "$GITHUB_OUTPUT"
+          echo "dl-key=zwrt-dl-${SAFE_REF}-$(date +%Y%W)" >> "$GITHUB_OUTPUT"
+          echo "dl-restore=zwrt-dl-${SAFE_REF}-" >> "$GITHUB_OUTPUT"
+          echo "safe_ref=${SAFE_REF}" >> "$GITHUB_OUTPUT"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "缓存键: tool=zwrt-tool-${SAFE_REF}-${COMMIT}, ccache=zwrt-ccache-${SAFE_REF}-${RUN_ID}-a${RUN_ATTEMPT}"
+
+      - name: Restore toolchain cache
+        id: cache-restore
+        if: ${{ env.IGNORE_CACHE != 'true' }}
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.cache-key.outputs.tool-key }}
+          # 第二行兼容旧版 zwrt-<ref>-<commit>-final 缓存，实现平滑迁移
+          restore-keys: |
+            ${{ steps.cache-key.outputs.tool-restore }}
+            zwrt-${{ steps.cache-key.outputs.safe_ref }}-
+          path: |
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      - name: Restore ccache cache
+        id: ccache-restore
+        if: ${{ env.IGNORE_CACHE != 'true' }}
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.cache-key.outputs.ccache-key }}
+          # 第二行兼容旧版缓存中附带的 .ccache，实现平滑迁移
+          restore-keys: |
+            ${{ steps.cache-key.outputs.ccache-restore }}
+            zwrt-${{ steps.cache-key.outputs.safe_ref }}-
+          path: ${{ env.CACHE_ROOT }}/.ccache
+
+      - name: Restore dl cache
+        id: dl-restore
+        if: ${{ env.IGNORE_CACHE != 'true' }}
+        uses: actions/cache/restore@v5
+        with:
+          key: ${{ steps.cache-key.outputs.dl-key }}
+          restore-keys: ${{ steps.cache-key.outputs.dl-restore }}
+          path: ${{ env.CACHE_ROOT }}/dl
+
+      - name: Prepare restored cache
+        id: prepare-cache
+        if: ${{ steps.cache-restore.outputs.cache-matched-key != '' }}
+        run: |
+          cd "$CACHE_ROOT"
+          echo "缓存来源: ${{ steps.cache-restore.outputs.cache-matched-key }}"
+          echo "cache-hit: ${{ steps.cache-restore.outputs.cache-hit }}"
+          # compile 戳去留由工具链指纹比对决定（脚本内部），不再看 key 是否
+          # 精确命中 —— commit 天天变，但 tools/toolchain 通常没变。
+          bash "$GITHUB_WORKSPACE/scripts/build-cache.sh" prepare "$CACHE_ROOT"
+
+      - name: Update & install feeds
+        run: |
+          cd "$CACHE_ROOT"
+          ok=0
+          for i in 1 2 3; do
+            echo "===== feeds update/install 第 $i 次 ====="
+            if ./scripts/feeds update -a && ./scripts/feeds install -a; then ok=1; break; fi
+            sleep 5
+          done
+          [ "$ok" -eq 1 ] || { echo "::error::feeds 更新失败"; exit 1; }
+
+      - name: Pull optional plugins (diy-part1.sh)
+        env:
+          DIY_PLUGINS: ${{ inputs.plugins || 'none' }}
+        run: |
+          cd "$CACHE_ROOT"
+          bash "$GITHUB_WORKSPACE/diy-part1.sh"
+
+      - name: Load configuration
+        env:
+          PROFILE: ${{ matrix.profile }}
+          ENABLE_FWUPDATE: ${{ env.ENABLE_FWUPDATE }}
+        run: |
+          bash scripts/prepare-config.sh "$PROFILE"
+
+      - name: Apply defaults (diy-part2.sh)
+        env:
+          PROFILE: ${{ matrix.profile }}
+          UPSTREAM_REF: ${{ env.UPSTREAM_REF }}
+          ENABLE_FWUPDATE: ${{ env.ENABLE_FWUPDATE }}
+        run: |
+          cd "$CACHE_ROOT"
+          bash "$GITHUB_WORKSPACE/diy-part2.sh"
+
+      - name: Validate configuration
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          cd "$CACHE_ROOT"
+          bash "$GITHUB_WORKSPACE/scripts/defconfig.sh" "$PWD" "$PROFILE"
+
+      - name: Download toolchain sources
+        if: >-
+          ${{ env.IGNORE_CACHE == 'true' || steps.cache-restore.outputs.cache-matched-key == '' }}
+        run: |
+          cd "$CACHE_ROOT"
+          for i in 1 2 3; do
+            echo "===== tools/toolchain 下载 第 $i 次 ====="
+            make tools/download toolchain/download -j16 && break
+            sleep 5
+          done
+          find dl -size -1024c -type f -delete 2>/dev/null || true
+          for pat in 'musl-*.tar.*' 'gcc-*' 'binutils-*'; do
+            ls dl/$pat >/dev/null 2>&1 || { echo "::error::工具链源码缺失 $pat"; exit 1; }
+          done
+          echo "工具链源码校验通过"
+
+      - name: Build tools & toolchain
+        id: toolchain
+        if: >-
+          ${{ env.IGNORE_CACHE == 'true' || steps.cache-restore.outputs.cache-matched-key == '' }}
+        run: |
+          cd "$CACHE_ROOT"
+          make tools/install -j"$(nproc)" || make tools/install -j1 V=s
+          make toolchain/install -j"$(nproc)" || make toolchain/install -j1 V=s
+          mkdir -p tmp && echo 1 > tmp/.build
+          # 工具链刚编好，对核心输入算指纹写 staging_dir/toolchain-fingerprint，
+          # 随下面的 Save toolchain cache 一起保存。下一轮 prepare 重算比对，
+          # 决定是否保留 compile 戳（不再依赖 key 是否精确命中）。
+          bash "$GITHUB_WORKSPACE/scripts/build-cache.sh" fingerprint "$CACHE_ROOT" || true
+          # 冻结 host 包的 build_dir 戳到 staging_dir/host/.builddir-stamps，
+          # 随下面的 Save toolchain cache 一起保存。下一轮缓存恢复后由
+          # build-cache.sh prepare 的 thaw 还原，避免 host 包重复自举。
+          bash "$GITHUB_WORKSPACE/scripts/build-cache.sh" freeze "$CACHE_ROOT" || true
+
+      - name: Save toolchain cache
+        if: >-
+          ${{ !cancelled() && matrix.cache_writer == true && steps.toolchain.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.tool-key }}
+          path: |
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      # ccache 补装：缓存命中时 tools/install 被跳过，若那份缓存没编过
+      # staging_dir/host/bin/ccache，rules.mk 的 TARGET_CC=ccache 会 Error 127。
+      # 缺二进制就补装，装不上就关掉 ccache，保证编译不中断。
+      - name: Setup ccache (ensure binary for cache-hit builds)
+        if: ${{ env.BUILD_SCOPE != 'toolchain-only' }}
+        run: |
+          set -euo pipefail
+          cd "$CACHE_ROOT"
+          # rules.mk 直接读 .config 的 CONFIG_CCACHE 决定 TARGET_CC 是否走 ccache。
+          if ! grep -q '^CONFIG_CCACHE=y' .config; then
+            sed -i '/^CONFIG_CCACHE=/d; /^# CONFIG_CCACHE is not set/d' .config
+            echo 'CONFIG_CCACHE=y' >> .config
+          fi
+          if [ ! -x staging_dir/host/bin/ccache ]; then
+            echo "ccache 二进制缺失，补装 tools/ccache ..."
+            if ! make tools/ccache/install -j"$(nproc)"; then
+              echo "::warning::tools/ccache 补装失败，关闭 ccache 继续编译（避免 Error 127）"
+              sed -i 's/^CONFIG_CCACHE=y/# CONFIG_CCACHE is not set/' .config
+            fi
+          fi
+          if grep -q '^CONFIG_CCACHE=y' .config && [ -x staging_dir/host/bin/ccache ]; then
+            echo "ccache 已启用: $(staging_dir/host/bin/ccache --version | head -1)"
+          else
+            echo "ccache 已关闭（不影响编译）"
+          fi
+
+      - name: Download packages
+        if: ${{ env.BUILD_SCOPE != 'toolchain-only' }}
+        run: |
+          cd "$CACHE_ROOT"
+          for i in 1 2 3; do
+            make download -j16 && break
+            sleep 5
+          done
+          find dl -size -1024c -type f -delete 2>/dev/null || true
+          echo "dl 文件数: $(ls -1 dl 2>/dev/null | wc -l)"
+
+      - name: Save dl cache
+        if: ${{ steps.dl-restore.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.dl-key }}
+          path: ${{ env.CACHE_ROOT }}/dl
+
+      - name: Show ccache stats (before compile)
+        if: ${{ env.BUILD_SCOPE != 'toolchain-only' }}
+        env:
+          CCACHE_DIR: ${{ env.CACHE_ROOT }}/.ccache
+        run: |
+          command -v ccache >/dev/null 2>&1 && ccache -s || true
+
+      - name: Compile firmware
+        id: compile
+        if: ${{ env.BUILD_SCOPE != 'toolchain-only' }}
+        run: |
+          set -o pipefail
+          cd "$CACHE_ROOT"
+          JOBS=$(awk -v p="$(nproc)" '/^MemAvailable:/{m=int($2/2097152)+1} END{print m<p?m:p}' /proc/meminfo)
+          JOBS=$(( JOBS < 1 ? 1 : JOBS ))
+          echo "开始编译 (${JOBS} 线程)，机型: ${{ matrix.profile }}"
+
+          LOGDIR="$GITHUB_WORKSPACE/build-logs"
+          mkdir -p "$LOGDIR"; : > "$LOGDIR/build.log"
+          try_build() {
+            local tag="$1"; shift
+            echo "::group::make $* [$tag]"
+            make "$@" 2>&1 | tee -a "$LOGDIR/build.log"
+            local rc=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            return "$rc"
+          }
+
+          if try_build "j${JOBS}" -j"${JOBS}"; then
+            echo "多线程编译成功"
+          else
+            FAILED_SUB=$(grep -oE 'ERROR: [^ ]+ failed to build' "$LOGDIR/build.log" \
+              | tail -1 | sed 's/^ERROR: //; s/ failed to build$//' || true)
+            case "$FAILED_SUB" in
+              target/linux) VERBOSE_TARGET="target/linux/install" ;;
+              package/*)    VERBOSE_TARGET="$FAILED_SUB/compile" ;;
+              *)            VERBOSE_TARGET="" ;;
+            esac
+            if [ -n "$VERBOSE_TARGET" ]; then
+              make -j1 V=s "$VERBOSE_TARGET" >> "$LOGDIR/build.log" 2>&1 || true
+              tail -60 "$LOGDIR/build.log"
+            elif ! try_build "j1" -j1; then
+              try_build "verbose" -j1 V=s
+            fi
+          fi
+
+          # 必须真正产出可刷写固件；仅有 buildinfo / packages 不算成功。
+          FIRMWARE_DIR=bin/targets/zte/zx279133
+          ITB_COUNT=$(find "$FIRMWARE_DIR" -maxdepth 1 -type f \
+            -name '*initramfs*.itb' 2>/dev/null | wc -l)
+          BIN_COUNT=$(find "$FIRMWARE_DIR" -maxdepth 1 -type f \
+            -name '*sysupgrade*.bin' 2>/dev/null | wc -l)
+          if [ "$ITB_COUNT" -lt 1 ] && [ "$BIN_COUNT" -lt 1 ]; then
+            echo "::group::失败定位"
+            grep -nE '(^|[[:space:]])(ERROR:|error:|\*\*\* .*Error [0-9]+)|unable to select|no such package|Image too big' \
+              "$LOGDIR/build.log" | tail -40 || true
+            echo "---- 末尾 40 行 ----"
+            tail -40 "$LOGDIR/build.log" || true
+            echo "::endgroup::"
+            cp -f "$LOGDIR/build.log" "$LOGDIR/failure.log" || true
+            echo "::error::编译失败：未找到 sysupgrade.bin / initramfs.itb 固件产物，详见 build-logs artifact"
+            exit 1
+          fi
+          echo "固件产物: sysupgrade.bin=${BIN_COUNT}, initramfs.itb=${ITB_COUNT}"
+
+          # 指纹不一致那轮 Prepare 删了 compile 戳，完整 make 会重编工具链；
+          # 这里刷新指纹 + 再冻一次戳，让本轮新工具链的输入指纹与 host 包戳
+          # 落到缓存里（缓存命中轮不写 tool 缓存，故不会覆盖正常产物）。
+          bash "$GITHUB_WORKSPACE/scripts/build-cache.sh" fingerprint "$CACHE_ROOT" || true
+          bash "$GITHUB_WORKSPACE/scripts/build-cache.sh" freeze "$CACHE_ROOT" || true
+
+          echo "status=success" >> "$GITHUB_OUTPUT"
+          echo "FILE_DATE=_$(date '+%Y%m%d%H%M')" >> "$GITHUB_ENV"
+
+      - name: Show ccache stats (after compile)
+        if: ${{ !cancelled() && env.BUILD_SCOPE != 'toolchain-only' }}
+        env:
+          CCACHE_DIR: ${{ env.CACHE_ROOT }}/.ccache
+        run: |
+          command -v ccache >/dev/null 2>&1 && ccache -s || true
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs-${{ matrix.key }}-${{ github.run_id }}
+          path: build-logs/
+          if-no-files-found: ignore
+
+      - name: Save ccache cache
+        # 只由第一个矩阵任务保存，避免多个任务同时上传同一个 key；
+        # 编译成功或失败都保存（失败时的部分对象下次仍可复用）。
+        if: >-
+          ${{ !cancelled() && matrix.cache_writer == true && steps.compile.outcome != 'skipped' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.ccache-key }}
+          path: ${{ env.CACHE_ROOT }}/.ccache
+
+      # 指纹不一致那轮 Prepare 删戳、完整 make 重编了 tools/toolchain。
+      # 冷启动的 Save toolchain cache 条件不满足（toolchain 步骤被跳过），
+      # 这里补存一次，把新工具链 + 新指纹 + 新戳镜像落到当前 commit 的 key，
+      # 否则下一轮前缀回退还会判不一致、重复重编。仅在 cache_writer 写，
+      # 且 rebuilt=true 只发生在前缀回退（当前 key 不存在），无覆盖冲突。
+      - name: Save toolchain cache (after fingerprint rebuild)
+        if: >-
+          ${{ !cancelled() && matrix.cache_writer == true
+              && steps.prepare-cache.outputs.rebuilt == 'true'
+              && steps.compile.outcome == 'success' }}
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          key: ${{ steps.cache-key.outputs.tool-key }}
+          path: |
+            ${{ env.CACHE_ROOT }}/staging_dir/host*
+            ${{ env.CACHE_ROOT }}/staging_dir/tool*
+
+      - name: Organize firmware
+        id: organize
+        if: ${{ steps.compile.outputs.status == 'success' }}
+        run: |
+          cd "$CACHE_ROOT/bin/targets/zte/zx279133"
+          rm -rf packages
+          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp firmware filenames with build time
+        if: ${{ steps.organize.outputs.status == 'success' }}
+        run: |
+          set -euo pipefail
+          cd "$FIRMWARE"
+          # 优先复用 diy-part2.sh 生成的构建时间戳，保证固件内描述时间与
+          # 文件名时间属于同一次构建（fwupdate 按分钟精度比对需要一致）。
+          if [ -f "$GITHUB_WORKSPACE/.zwrt_build_ts" ]; then
+            TS="$(cat "$GITHUB_WORKSPACE/.zwrt_build_ts")"
+          else
+            NOW=$(date '+%Y-%m-%d %H:%M:%S')
+            DATE_PART=${NOW%% *}
+            TIME_PART=${NOW#* }
+            TS="${DATE_PART}_${TIME_PART//:/}"
+          fi
+          echo "FW_TS=${TS}" >> "$GITHUB_ENV"
+          for f in *.bin *.itb *.tar; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].*) continue ;;
+            esac
+            ext="${f##*.}"
+            mv -f -- "$f" "${f%.*}-${TS}.${ext}"
+            echo "  $f -> ${f%.*}-${TS}.${ext}"
+          done
+          rm -f sha256sums
+          sha256sum * > sha256sums 2>/dev/null || true
+
+      - name: Upload firmware directory
+        if: ${{ steps.organize.outputs.status == 'success' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: zwrt-bw-${{ matrix.key }}${{ env.FILE_DATE }}
+          path: ${{ env.FIRMWARE }}/
+          if-no-files-found: error
+
+      - name: Generate release notes
+        id: tag
+        if: >-
+          ${{ env.UPLOAD_RELEASE == 'true' && env.BUILD_SCOPE == 'firmware' && steps.organize.outputs.status == 'success' }}
+        run: |
+          set -euo pipefail
+          TAG=$(printf '%s' "zwrt-bw-${{ matrix.key }}-${{ steps.cache-key.outputs.safe_ref }}" \
+            | sed 's/[^a-zA-Z0-9._-]/-/g')
+          echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## ZWRT-BootWeb 自动编译固件（BootWeb 引导器专用布局）"
+            echo ""
+            echo "| 项目 | 详情 |"
+            echo "|------|------|"
+            echo "| 机型 | \`${{ matrix.name }}\` |"
+            echo "| Profile | \`${{ matrix.profile }}\` |"
+            echo "| 上游 | ${REPO_URL} |"
+            echo "| 引导器 | [lu-1991/BootWeb](https://github.com/lu-1991/BootWeb) |"
+            echo "| 分支 | \`${UPSTREAM_REF}\` |"
+            echo "| 提交 | \`${{ steps.cache-key.outputs.commit }}\` |"
+            echo "| 编译时间 | ${FW_TS:-$(date '+%Y-%m-%d %H:%M:%S')} (Asia/Shanghai) |"
+            echo ""
+            echo "### 固件文件校验"
+            echo '```'
+            (cd "$FIRMWARE" && sha256sum * 2>/dev/null | grep -v sha256sums)
+            echo '```'
+            echo ""
+            echo "> 固定 tag \`zwrt-bw-<profile>-<ref>\` 滚动发布，取文件名时间戳最新的一份刷机。"
+            echo ">"
+            echo "> 刷写：BootWeb 网页恢复台 \`http://192.168.1.1/\` → 首次先「重建 UBI」→ 选择 \`*-squashfs-sysupgrade.bin\` 上传刷入；"
+            echo "> 已运行本固件的设备可直接用 LuCI / \`sysupgrade\` 升级（自动写入 UBI 的 kernel/rootfs/rootfs_data 卷）。"
+          } > "$GITHUB_WORKSPACE/release.txt"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Prune stale release assets
+        if: ${{ env.UPLOAD_RELEASE == 'true' && env.PRUNE_RELEASE == 'true' && steps.tag.outputs.status == 'success' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          REL_ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.id' 2>/dev/null || true)
+          if [ -z "$REL_ID" ]; then
+            echo "Release $TAG 尚不存在，跳过清理"
+            exit 0
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$REL_ID/assets" \
+            --jq '.[].name' 2>/dev/null > assets.txt || true
+          COUNT=0
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            echo "删除旧资产: $name"
+            gh release delete-asset "$TAG" "$name" --repo "$GITHUB_REPOSITORY" -y 2>/dev/null || true
+            COUNT=$((COUNT + 1))
+          done < assets.txt
+          echo "已清理 $COUNT 个旧资产（Release $TAG 本身保留）"
+
+      - name: Upload firmware to release
+        if: ${{ steps.tag.outputs.status == 'success' }}
+        uses: softprops/action-gh-release@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.tag.outputs.release_tag }}
+          body_path: release.txt
+          prerelease: true
+          fail_on_unmatched_files: false
+          files: ${{ env.FIRMWARE }}/*
+
+      - name: Delete old workflow runs
+        if: ${{ steps.compile.outputs.status == 'success' }}
+        uses: Mattraks/delete-workflow-runs@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          retain_days: 7
+          keep_minimum_runs: 10

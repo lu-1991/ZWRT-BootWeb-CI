@@ -1,0 +1,13 @@
+# Pulled upstream source and local build outputs
+/openwrt/
+/bin/
+/build_dir/
+/staging_dir/
+/dl/
+/tmp/
+/logs/
+*.log
+
+# Local helpers
+.env
+.DS_Store

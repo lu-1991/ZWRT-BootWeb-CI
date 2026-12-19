@@ -1,0 +1,243 @@
+name: Clean ZWRT Build Caches
+
+# 缓存清理。定时每周一 04:20 UTC 只做 rollover（每个缓存族留最新一代）；
+# 手动可切换 prefix / all / runs。
+# 本仓库没有 Release 缓存备份，所以 all 只删 Actions 缓存，不涉及 Release。
+# runs 模式删的是构建历史（连带日志与 artifacts），不释放缓存配额。
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '清理模式'
+        required: true
+        default: 'rollover'
+        type: choice
+        options:
+          - rollover
+          - prefix
+          - all
+          - runs
+      prefix:
+        description: 'mode=prefix 时要删的前缀（如 zwrt-ccache-next-）'
+        required: false
+        default: ''
+      workflow:
+        description: 'mode=runs 时要清的构建工作流文件名；填 all 表示全部工作流'
+        required: false
+        default: 'build.yml'
+      keep_runs:
+        description: 'mode=runs 时保留最近 N 次已完成运行（0=全清；未完成的不占名额）'
+        required: false
+        default: '5'
+      cancel_running:
+        description: 'mode=runs 时是否先取消仍在运行/排队的构建（默认否，只跳过）'
+        required: false
+        default: 'false'
+        type: boolean
+  schedule:
+    - cron: '20 4 * * 1'
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  MODE: ${{ github.event.inputs.mode || 'rollover' }}
+  PREFIX: ${{ github.event.inputs.prefix || '' }}
+  WF: ${{ github.event.inputs.workflow || 'build.yml' }}
+  KEEP_RUNS: ${{ github.event.inputs.keep_runs || '5' }}
+  CANCEL_RUNNING: ${{ github.event.inputs.cancel_running || 'false' }}
+
+jobs:
+  clean:
+    name: Clean caches
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Show before
+        run: |
+          echo "===== 清理前 ====="
+          gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
+            --json key,sizeInBytes,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[]
+              | "\(.createdAt[0:16]) \(.sizeInBytes/1048576|floor)MB \(.key)"'
+          gh cache list -R "$GITHUB_REPOSITORY" --limit 200 --json sizeInBytes \
+            --jq '"总占用 \(([.[].sizeInBytes] | add // 0) / 1048576 | floor) MB"'
+
+      - name: Clean
+        run: |
+          set -uo pipefail
+          DELETED=0
+          FAILED=0
+          SKIPPED=0
+
+          del() {
+            if gh cache delete "$1" -R "$GITHUB_REPOSITORY" 2>/dev/null; then
+              echo " ✅ $2"
+              DELETED=$((DELETED+1))
+            else
+              echo " ⚠️ 失败 $2"
+              FAILED=$((FAILED+1))
+            fi
+          }
+
+          case "$MODE" in
+            all)
+              echo "=== 模式 all：删除全部 Actions 缓存（不含 Release）==="
+              gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
+                --json id,key --jq '.[] | [.id,.key] | @tsv' > all.tsv
+              while IFS=$'\t' read -r id key; do
+                [ -n "${id:-}" ] || continue
+                del "$id" "$key"
+              done < all.tsv
+              ;;
+
+            prefix)
+              [ -n "$PREFIX" ] || { echo "::error::mode=prefix 必须填 prefix"; exit 1; }
+              echo "=== 模式 prefix：删除 ${PREFIX}* ==="
+              gh cache list -R "$GITHUB_REPOSITORY" --limit 200 --key "$PREFIX" \
+                --json id,key --jq '.[] | [.id,.key] | @tsv' > prefix.tsv
+              while IFS=$'\t' read -r id key; do
+                [ -n "${id:-}" ] || continue
+                del "$id" "$key"
+              done < prefix.tsv
+              ;;
+
+            runs)
+              echo "=== 模式 runs：清理构建历史（workflow=$WF，保留最近 $KEEP_RUNS 次已完成运行）==="
+              case "$KEEP_RUNS" in
+                ''|*[!0-9]*)
+                  echo "::error::keep_runs 必须是非负整数，当前='$KEEP_RUNS'"
+                  exit 1
+                  ;;
+              esac
+              WF_ARGS=()
+              if [ "$WF" != 'all' ]; then
+                WF_ARGS=(--workflow "$WF")
+              fi
+              # --limit 1000：gh 会自动翻页；历史超过 1000 条时再跑一次即可
+              gh run list -R "$GITHUB_REPOSITORY" "${WF_ARGS[@]}" --limit 1000 \
+                --json databaseId,createdAt,status,conclusion,workflowName \
+                --jq 'sort_by(.createdAt) | reverse | .[]
+                  | [.databaseId, .createdAt, .status, (.conclusion // ""), (.workflowName // "")] | @tsv' \
+                > runs.tsv
+              echo "共列出 $(wc -l < runs.tsv) 次运行"
+              IDX=0
+              while IFS=$'\t' read -r id created status conclusion wfname; do
+                [ -n "${id:-}" ] || continue
+                # 绝不动本次清理任务自己（workflow=all 时它也会被列出来）
+                if [ "$id" = "${GITHUB_RUN_ID:-}" ]; then
+                  echo " ⏭ $id 本次清理任务自身，跳过"
+                  continue
+                fi
+                FORCE=0
+                # GitHub 只允许删除已完成或超过两周的运行；进行中/排队默认跳过
+                if [ "$status" != 'completed' ]; then
+                  if [ "$CANCEL_RUNNING" != 'true' ]; then
+                    echo " ⏭ $id ${created:0:16} $status 未完成，跳过（cancel_running=true 可处理）"
+                    SKIPPED=$((SKIPPED+1))
+                    continue
+                  fi
+                  echo " 🛑 取消 $id ($status) ..."
+                  gh run cancel "$id" -R "$GITHUB_REPOSITORY" --force >/dev/null 2>&1 || true
+                  st=unknown
+                  for i in $(seq 1 12); do
+                    st=$(gh run view "$id" -R "$GITHUB_REPOSITORY" \
+                      --json status -q .status 2>/dev/null || echo unknown)
+                    [ "$st" = 'completed' ] && break
+                    sleep 5
+                  done
+                  if [ "$st" != 'completed' ]; then
+                    echo " ⏭ $id 取消后仍未结束，跳过删除（下次运行再清）"
+                    SKIPPED=$((SKIPPED+1))
+                    continue
+                  fi
+                  FORCE=1
+                fi
+                # 保留名额只给原本已完成的运行，刚被取消的不占名额
+                if [ "$FORCE" = '0' ]; then
+                  IDX=$((IDX+1))
+                  if [ "$IDX" -le "$KEEP_RUNS" ]; then
+                    echo " ✅ 保留 #$IDX $id ${created:0:16} ${conclusion:-$status} ${wfname:-}"
+                    continue
+                  fi
+                fi
+                if gh api --method DELETE \
+                  "repos/$GITHUB_REPOSITORY/actions/runs/$id" >/dev/null 2>&1; then
+                  echo " 🗑 $id ${created:0:16} ${conclusion:-$status} ${wfname:-}"
+                  DELETED=$((DELETED+1))
+                else
+                  echo " ⚠️ $id 删除失败"
+                  FAILED=$((FAILED+1))
+                fi
+              done < runs.tsv
+              ;;
+
+            rollover)
+              echo "=== 模式 rollover：每个缓存族只留最新一代 ==="
+              gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
+                --json id,key,createdAt > all.json
+              jq -r -f "$GITHUB_WORKSPACE/scripts/cache-roll.jq" all.json > del.tsv
+              if [ ! -s del.tsv ]; then
+                echo "没有需要清理的旧代"
+                exit 0
+              fi
+              echo "待删 $(wc -l < del.tsv) 个："
+              while IFS=$'\t' read -r id key; do
+                [ -n "${id:-}" ] || continue
+                del "$id" "$key"
+              done < del.tsv
+              ;;
+
+            *)
+              echo "::error::未知模式 $MODE"
+              exit 1
+              ;;
+          esac
+
+          echo "删除 $DELETED 个，跳过 $SKIPPED 个，失败 $FAILED 个"
+
+      - name: Show after
+        if: always()
+        run: |
+          echo "===== 清理后 ====="
+          gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
+            --json key,sizeInBytes,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[]
+              | "\(.createdAt[0:16]) \(.sizeInBytes/1048576|floor)MB \(.key)"'
+          {
+            echo "### 缓存清理（mode=$MODE）"
+            echo ""
+            echo '```'
+            gh cache list -R "$GITHUB_REPOSITORY" --limit 200 \
+              --json key,sizeInBytes,createdAt \
+              --jq 'sort_by(.createdAt) | reverse | .[]
+                | "\(.createdAt[0:16]) \(.sizeInBytes/1048576|floor)MB \(.key)"'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$MODE" = 'runs' ]; then
+            WF_ARGS=()
+            if [ "$WF" != 'all' ]; then
+              WF_ARGS=(--workflow "$WF")
+            fi
+            RUNS_AFTER=$(gh run list -R "$GITHUB_REPOSITORY" "${WF_ARGS[@]}" --limit 20 \
+              --json databaseId,createdAt,status,conclusion,workflowName \
+              --jq 'sort_by(.createdAt) | reverse | .[]
+                | "\(.createdAt[0:16]) \(.status)/\(.conclusion // "") \(.workflowName // "") #\(.databaseId)"')
+            echo "===== 构建历史（清理后）====="
+            printf '%s' "$RUNS_AFTER"
+            {
+              echo ""
+              echo "### 构建历史（清理后，最近 20 次）"
+              echo '```'
+              printf '%s' "$RUNS_AFTER"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       device:
-        description: "机型单选（all=全部；若下方勾选了机型，以勾选为准）"
+        description: "机型单选（all=全部；若下方 devices 填了机型，以 devices 为准）"
         required: true
         default: all
         type: choice
@@ -53,134 +53,13 @@ on:
           - star_sg659hz
           - zte_zxslc-sr1010
           - zte_zxslc-sr1010-max
-      # 多选机型：勾选任意一项即按勾选列表构建（忽略上面的 device 单选）；
-      # 一个都不勾时回退到 device。最多并发 8 个；每个任务使用独立 runner，
-      # 公开仓库并发额度足够，调高后全量编译的轮次从 5 轮降到 2 轮。
-      sel_zte_zxslc_sr1010:
-        description: "☑ ZTE ZXSLC SR1010"
+      # 多选机型（devices）：空格/逗号分隔，填了就忽略上面的 device 单选；
+      # 支持 key 或 profile，大小写与 -/_ 不敏感。最多并发 8 个；每个任务使用独立 runner。
+      devices:
+        description: "多选机型（空格或逗号分隔的 key/profile，如 zte_g7615 zte_hx5_fm1pro；填了就忽略上面的 device）"
         required: false
-        default: false
-        type: boolean
-      sel_zte_zxslc_sr1010_max:
-        description: "☑ ZTE ZXSLC SR1010 Max"
-        required: false
-        default: false
-        type: boolean
-      sel_star_sg350h:
-        description: "☑ STAR SG350H"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7005mv3:
-        description: "☑ ZTE ZXHN F7005MV3"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7005tv3:
-        description: "☑ ZTE ZXHN F7005TV3"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7015tv3:
-        description: "☑ ZTE ZXHN F7015TV3"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7015uv3b:
-        description: "☑ ZTE ZXHN F7015UV3b"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7615uv3b:
-        description: "☑ ZTE ZXHN F7615UV3b"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7615:
-        description: "☑ ZTE ZXHN G7615"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7615av5:
-        description: "☑ ZTE ZXHN G7615AV5"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7615v2:
-        description: "☑ ZTE ZXHN G7615V2"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7715v5:
-        description: "☑ ZTE ZXHN G7715V5"
-        required: false
-        default: false
-        type: boolean
-      sel_cmdc_hx5_9salite:
-        description: "☑ CMDC HX5-9saLite"
-        required: false
-        default: false
-        type: boolean
-      sel_skyworth_sk_d840n:
-        description: "☑ Skyworth SK-D840N"
-        required: false
-        default: false
-        type: boolean
-      sel_skyworth_sk_d849n_cu:
-        description: "☑ Skyworth SK-D849N CU"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7611v2:
-        description: "☑ ZTE ZXHN G7611V2"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_g7615a:
-        description: "☑ ZTE ZXHN G7615A"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_hx5_fm1pro:
-        description: "☑ ZTE ZXHN HX5-FM1Pro"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7015mv3:
-        description: "☑ ZTE ZXHN F7015MV3"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7615mv3:
-        description: "☑ ZTE ZXHN F7615MV3"
-        required: false
-        default: false
-        type: boolean
-      sel_zte_f7615mv30:
-        description: "☑ ZTE ZXHN F7615MV30"
-        required: false
-        default: false
-        type: boolean
-      sel_star_sg651h:
-        description: "☑ STAR SG651H"
-        required: false
-        default: false
-        type: boolean
-      sel_star_sg659hz:
-        description: "☑ STAR SG659HZ"
-        required: false
-        default: false
-        type: boolean
-      sel_skyworth_sk_d841n:
-        description: "☑ Skyworth SK-D841N"
-        required: false
-        default: false
-        type: boolean
-      sel_skyworth_sk_d847n:
-        description: "☑ Skyworth SK-D847N"
-        required: false
-        default: false
-        type: boolean
+        default: ""
+        type: string
       upstream_ref:
         description: "上游分支"
         required: false
@@ -260,7 +139,7 @@ jobs:
         id: set
         env:
           SELECTED: ${{ inputs.device || 'all' }}
-          INPUTS_JSON: ${{ toJSON(inputs) }}
+          DEVICES: ${{ inputs.devices || '' }}
         run: |
           set -euo pipefail
           ALL='[
@@ -290,27 +169,21 @@ jobs:
             {"key":"skyworth_sk-d841n","name":"Skyworth SK-D841N","profile":"skyworth_sk-d841n"},
             {"key":"skyworth_sk-d847n","name":"Skyworth SK-D847N","profile":"skyworth_sk-d847n"}
           ]'
-          # 勾选框（sel_*）优先：勾了任意一个就只编译勾中的机型；
-          # 一个都没勾才回退到 device 单选（定时任务无 inputs，走 all）。
-          CHECKED=$(echo "${INPUTS_JSON:-{}}" | jq -r '
-            [ to_entries[]
-              | select(.key | startswith("sel_"))
-              | select(.value == true or .value == "true")
-              | .key | sub("^sel_"; "")
-            ] | join(",")
-          ' 2>/dev/null || true)
-          if [ -n "$CHECKED" ]; then
-            MATRIX=$(echo "$ALL" | jq -c --arg csv "$CHECKED" \
-              '{include: [.[] | (.key | gsub("-"; "_")) as $k
-                | select(($csv | split(",") | index($k)) != null)]}')
-            echo "勾选机型: ${CHECKED}"
+          # 多选 devices 优先：空格/逗号分隔的 key 或 profile（大小写、-/_ 不敏感）；
+          # 留空时回退到 device 单选（all = 全部）。
+          WANT=$(printf '%s' "${DEVICES:-}" | tr ',;' '  ' | tr 'A-Z' 'a-z' | tr '_' '-' | xargs 2>/dev/null || true)
+          if [ -n "$WANT" ]; then
+            MATRIX=$(echo "$ALL" | jq -c --arg want "$WANT" \
+              '{include: [.[] | ((.key | ascii_downcase | gsub("_"; "-")) as $k
+                | select(($want | split(" ") | index($k)) != null))]}')
+            echo "多选机型: ${WANT}"
           else
             MATRIX=$(echo "$ALL" | jq -c --arg d "$SELECTED" \
-              '{include: [.[] | select($d == "all" or .key == $d)]}')
+              '{include: [.[] | select($d == "all" or .key == $d or .profile == $d)]}')
             echo "单选机型: ${SELECTED}"
           fi
           if [ "$(echo "$MATRIX" | jq -r '.include | length')" -eq 0 ]; then
-            echo "::error::未匹配到机型（勾选=${CHECKED:-无}，单选=$SELECTED）"
+            echo "::error::未匹配到机型（多选=${WANT:-无}，单选=$SELECTED）"
             exit 1
           fi
           # 只让第一个矩阵任务写共享缓存（toolchain / ccache），避免多个任务

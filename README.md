@@ -108,8 +108,8 @@ Target 为 `zte / zx279133`，下列 profile 与上游 `target/linux/zte/image/`
 
 在 Actions 页面选择 **Build ZWRT-BootWeb Firmware** → **Run workflow**：
 
-- **勾选多个机型**：`Run workflow` 表单里的 `☑ ...` 勾选框可任意多选（25 个机型各一个）。只要勾了任意一个，就只编译勾中的机型，`device` 单选被忽略；一个都不勾才按 `device` 走。默认同时最多 8 个并发（每个任务使用独立 runner，公开仓库并发额度足够）。
-- `device`：机型单选；`all` 表示全部（全部勾选框均未勾选时生效）
+- **多选机型 `devices`**：在 `devices` 输入框里填机型，空格或逗号分隔（key 或 profile 名均可，大小写与 `-`/`_` 不敏感，例如 `zte_g7615 zte_hx5_fm1pro`）。只要填了任意内容，就只编译匹配到的机型，`device` 单选被忽略；留空才按 `device` 走。默认同时最多 8 个并发（每个任务使用独立 runner，公开仓库并发额度足够）。
+- `device`：机型单选；`all` 表示全部（`devices` 留空时生效）
 - `upstream_ref`：上游分支，可选 `next`（默认）/ `master`（停更分支，仅用于复现旧固件）
 - `plugins`：可选插件（`none` / `common` / `all` / 空格分隔的包名）
 - `scope`：`firmware` 正常出包；`toolchain-only` 仅预热缓存

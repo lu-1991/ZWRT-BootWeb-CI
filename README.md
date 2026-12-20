@@ -164,6 +164,38 @@ rollover（每族只留最新一代），也可手动选 `all` 清空缓存、`p
   `Setup ccache` 步骤会补装 `tools/ccache`，仍失败则关闭 ccache，避免 `TARGET_CC` 报
   Error 127。另外 `prepare` 只刷新非 target 的 stamp，避免误让固件包跳过重编。
 
+## SG350H 下行 TCP 乱序排查（不用重编）
+
+上游 issue `fxfall/ZWRT#341` 反馈 SG350H 在 `br-wan = lan1 + pon.2001` 下下行 TCP 大量乱序。实测关掉 L2B 硬桥后软桥入口 `pon.2001` 依然乱序，问题不在 `zfp-l2b`，目前怀疑 XG-PON RX 的 `rx_hash`（`npu` 模块把 PON RX 按 8 桶 RSS 分到 CPU RX 队列 0/1，两个 NAPI 分别绑在 CPU0/CPU1）。可先用下面步骤做 A/B：
+
+1. 确认当前 L2B / RSS 状态：
+   ```sh
+   cat /sys/kernel/debug/zx279133-l2br          # 看 ppu_armed / slot[0] / pon_active_count
+   ethtool -x lan1                              # 默认 0 0 0 0 1 1 1 1（rx_rss_map[0]=0xf0）
+   ```
+2. 关 L2B 硬桥（回退 Linux 软桥，`pon.2001` 仍正常转发）：
+   ```sh
+   bridge link set dev pon.2001 isolated on
+   ip link set pon.2001 down && ip link set pon.2001 up
+   cat /sys/kernel/debug/zx279133-l2br          # pon_active_count 应为 0，reject reason=pon_port_invalid
+   ```
+   恢复：`bridge link set dev pon.2001 isolated off` 后再 down/up 一次。
+3. 只测 RSS（不重启）：把全部哈希桶压到队列 0：
+   ```sh
+   ethtool -X lan1 indir 0 0 0 0 0 0 0 0
+   ```
+   恢复：`ethtool -X lan1 indir 0 0 0 0 1 1 1 1`。若报 `Remove hardware-offloaded flows`/`Operation not supported`，改走下一步冷启动测试。
+4. 冷启动关闭 RX hash（模块参数只读，只能加载时传）：
+   ```sh
+   sed -i '/^npu/s/$/ rx_hash=0 rx_hash_ipv6=0/' /etc/modules.d/30-npu
+   sync && reboot
+   cat /sys/module/npu/parameters/rx_hash     # 应为 N
+   ethtool -x lan1                            # 应报 Operation not supported
+   ```
+   恢复：删掉 `30-npu` 里追加的 `rx_hash=0 rx_hash_ipv6=0` 后重启。
+
+> 说明：`isolated on` 只让 `zfp-l2b` 拒绝该 PON slot，不影响 Linux 桥的 `pon.2001 <-> lan1` 转发；`rx_hash` / `rx_hash_ipv6` 为 0444 只读参数，运行期改不了，所以第 4 步要重启。
+
 ## 修改配置
 
 - **增加软件包**：编辑 `configs/common.config` 或对应机型的 `configs/<profile>.config`。

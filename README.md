@@ -27,13 +27,17 @@ BootWeb 用一块位于闪存尾部的连续 UBI 区域替代原厂多分区布�
 每次编译在 `scripts/prepare-config.sh` 阶段自动执行 `scripts/bootweb-adapt.py`（幂等）：
 
 1. **DTS 分区表**（改写上游 `target/linux/zte/files/arch/arm64/boot/dts/zte/*.dts`）
-   - 单 UBI 机型：`ubi` 分区（`linux,ubi`）移到上表对应区域（ZX279133 → `0x04700000 + 0x0b900000`），节点名同步为 `partition@4700000`；删除落在 UBI 区域内的 `bbt_reserved`。
+   - 单 UBI 机型（ZX279133）：`ubi` 分区（`linux,ubi`）移到上表对应区域（`0x04700000 + 0x0b900000`），节点名同步为 `partition@4700000`；删除落在 UBI 区域内的 `bbt_reserved`。覆盖 G7615AV5 / G7615V2 / F7005 系列（F7005MV3、F7005TV3、F7015TV3、F7015UV3b、F7015MV3、F7615UV3b、F7615MV3、F7615MV30）/ G7715V5 / SK-D849N CU。
+   - 单 UBI 机型（ZX279132）：HX5-FM1Pro 的 `ubi` 改为 `0x03f00000 + 0x0c100000` 并删除 `bbt_reserved`。
+   - 只读 / 缺 `linux,ubi` 的单 UBI 机型（F7615MV3）：同时去掉 `ubi` 节点的 `read-only` 并补 `compatible = "linux,ubi"`。
    - SG350H：保留 `mtd-concat` 双段结构，`ubiconcat0` → `0x05800000 + 0x05380000`，`ubiconcat1` → `0x0ab80000 + 0x05380000`，concat 内 `ubi` → `0x0a700000`，`zte,boot-mode-mask/match` 清零（固定走并口 Denali NAND），保留 `0xff00000` 的 `GN25L95_datas`。
-   - G7615（ZX279132）：由 Syzygy 双 UBI（`rootfs` + `rootfs_data`）改为单个 193 MiB `ubi` 分区 `0x03f00000 + 0x0c100000`（`partition@3f00000`），删除 `bbt_reserved`。
+   - G7615 / G7615A（ZX279132）：由 Syzygy 双 UBI（`rootfs` + `rootfs_data`）改为单个 193 MiB `ubi` 分区 `0x03f00000 + 0x0c100000`（`partition@3f00000`），删除 `bbt_reserved`。
+   - G7611V2（ZX279133）：保留 48 MiB `kernel1`，删除 `kernel2` / `osgi1` / `osgi2` / `plugin_data` / `bbt_reserved`，在 `0x04700000` 追加 185 MiB `ubi`。
    - 脚本会校验：分区互不重叠、不越过 256 MiB、恰好一个 `ubi` 分区且大小正确，否则构建直接失败。
-2. **内核镜像**（改写上游 `target/linux/zte/image/pon-onus.mk`）
+2. **内核镜像**（改写上游 `target/linux/zte/image/pon-onus.mk` 与 `boards/community/*.mk`）
    - `zte-xgpon-onu-zxboot-ubi` 模板（SG350H 等）去掉 `zte-onu-kernel-slot 0x2000000` 的 `0x99999999` 外壳，`sysupgrade.bin` 的 `kernel` 直接是裸 FIT（BootWeb 从 UBI `kernel` 卷读取 FIT）。
-   - `Device/zte_g7615` 改用 nand-ubi 的 `sysupgrade-tar`（`root` 为 SquashFS，BootWeb 要求 `hsqs`），保留 `fit-64bit` 内核与 `conf@132SG` 配置。
+   - `Device/zte_g7615` 与 `Device/zte_g7615a` 改用 nand-ubi 的 `sysupgrade-tar`（`root` 为 SquashFS，BootWeb 要求 `hsqs`），保留 `fit-64bit` 内核与 `conf@132SG` 配置。
+   - G7611V2、F7615MV3 去掉上游的 `IMAGES :=` / `ARTIFACTS :=` 限制，让 nand-ubi 模板生成持久化 `sysupgrade.bin`。
 3. **系统内升级**（改写上游 `base-files/lib/upgrade/platform.sh`）
    - 检测到 `ubi` 分区上存在名为 `kernel` 的 UBI 卷（即当前由 BootWeb 引导）时走 BootWeb 分支：校验 tar（SquashFS root + 裸 FIT 或 `0x99999999` 包裹的 FIT kernel），再以 `CI_KERNPART=kernel`、`CI_SKIP_KERNEL_MTD=1`、`CI_UBIPART=ubi` 调 `nand_do_upgrade`，重写 UBI 的 `kernel` / `rootfs` / `rootfs_data` 卷；不再写 raw `kernel` 分区或 `kernel1` 槽。
    - 未检测到 BootWeb 时保留上游原有升级逻辑（`sr1010` 等专用分支不受影响）。
@@ -55,15 +59,35 @@ Target 为 `zte / zx279133`，下列 profile 与上游 `target/linux/zte/image/`
 | `zte_f7615uv3b` | ZTE ZXHN F7615UV3b | ✅ 185 MiB 布局 | 同上 |
 | `zte_g7715v5` | ZTE ZXHN G7715V5（测试，WiFi 7） | ✅ 185 MiB 布局 | 同上 |
 | `skyworth_sk-d849n-cu` | Skyworth SK-D849N CU | ✅ 185 MiB 布局 | 同上 |
+| `zte_g7611v2` | ZTE ZXHN G7611V2 | ✅ 185 MiB 布局 | BootWeb 已有 G7611V2 板型识别；`kernel1` 后追加 `ubi`，并放开上游 `IMAGES :=` 生成 sysupgrade |
+| `zte_hx5_fm1pro` | ZTE ZXHN HX5-FM1Pro（ZX279132） | ✅ 193 MiB 布局 | BootWeb 已有 HX5-FM1Pro 板型识别；`ubi` 改为 `0x03f00000 + 0x0c100000` |
+| `zte_g7615a` | ZTE ZXHN G7615A（ZX279132） | ✅ 193 MiB 布局 | 同 G7615（Syzygy → 单 UBI，模板改为 sysupgrade-tar + fit-64bit）；待 BootWeb 增加板型 |
+| `zte_f7015mv3` | ZTE ZXHN F7015MV3 | ✅ 185 MiB 布局 | ZX279133 SPI-NAND；待 BootWeb 支持板型 |
+| `zte_f7615mv3` | ZTE ZXHN F7615MV3 | ✅ 185 MiB 布局 | 去掉 `ubi` 只读并放开 `IMAGES :=` 生成 sysupgrade；待 BootWeb 支持板型 |
+| `zte_f7615mv30` | ZTE ZXHN F7615MV30 | ✅ 185 MiB 布局 | ZX279133 SPI-NAND；待 BootWeb 支持板型 |
 | `cmdc_hx5-9salite` | CMDC HX5-9saLite | ⚠️ 保持原厂 ZWRT 布局 | `parameter tags` @`0x04800000` 落在 BootWeb-133 的 UBI 区域内，BootWeb 暂无匹配布局 |
 | `skyworth_sk-d840n` | Skyworth SK-D840N | ⚠️ 保持原厂 ZWRT 布局 | 同上（SG350H 风格 zxboot 布局，`others`/`parameter tags` 在 UBI 区域内） |
+| `skyworth_sk-d841n` | Skyworth SK-D841N | ⚠️ 保持原厂 ZWRT 布局 | 同上（新机型，zxboot-ubi 布局 `others`/`parameter tags`/`wlan` 落在 UBI 区域内） |
+| `skyworth_sk-d847n` | Skyworth SK-D847N | ⚠️ 保持原厂 ZWRT 布局 | 同上 |
+| `star_sg651h` | STAR SG651H | ⚠️ 保持原厂 ZWRT 布局 | 上游 initramfs-only（RAM-boot）；`others`/`parameter tags`/`wlan` 在 UBI 区域内 |
+| `star_sg659hz` | STAR SG659HZ | ⚠️ 保持原厂 ZWRT 布局 | 上游 initramfs-only；`parameter tags` @`0x0a700000` 落在 UBI 区域内 |
 | `zte_zxslc-sr1010` | ZTE ZXSLC SR1010（双槽） | ⚠️ 保持原厂 ZWRT 布局 | 128 MiB SPI-NAND，小于 BootWeb ZX279133 的 185 MiB UBI 区域；且为双槽 vendor 包 |
 | `zte_zxslc-sr1010-max` | ZTE ZXSLC SR1010 Max | ⚠️ 保持原厂 ZWRT 布局 | 128 MiB SPI-NAND，UBI 区域放不下 |
 
-> ⚠️ 标记的 4 个机型仍会正常编译（产出与 ZWRT-CI 相同的原厂布局固件），只是尚未适配 BootWeb。
+> ⚠️ 标记的 8 个机型仍会正常编译（产出与 ZWRT-CI 相同的原厂布局固件），只是尚未适配 BootWeb。
 > 上游新增机型时，需要在 `configs/` 新建同名 `.config`，在 `.github/workflows/build.yml` 的
 > `prepare` 矩阵中加入一项，并在 `scripts/bootweb-adapt.py` 中登记其 DTS 适配规则（或列入
 > `STOCK_PROFILES`）。
+>
+> 上游另有两个并口 Denali NAND 新机型（`cmdc_dcmg150`、`cmcc_fxm6000`）暂未纳入：上游仅出
+> initramfs，且 BootWeb 当前的并口时序只适配 SG350H。
+
+**内置插件**
+
+- 默认启用（`configs/common.config`）：`luci-app-prism`、`luci-app-lumen`、`luci-theme-aerowrt`。
+- 随上游 `target.mk` / `DEVICE_PACKAGES` 自动装配：`luci-app-cpufreq`（带 boot-loop 保护）、
+  `luci-app-zte-pon`、`luci-app-zte-sqm`、`luci-app-zte-mesh`、`luci-app-zte-fttr`（新机型）等。
+- 既有：`luci-app-zte-iptv`、`luci-app-flowproxy`、`luci-app-samba4` 等（见 `configs/common.config`）。
 
 ## 刷写方式
 
@@ -84,7 +108,7 @@ Target 为 `zte / zx279133`，下列 profile 与上游 `target/linux/zte/image/`
 
 在 Actions 页面选择 **Build ZWRT-BootWeb Firmware** → **Run workflow**：
 
-- **勾选多个机型**：`Run workflow` 表单里的 `☑ ...` 勾选框可任意多选（15 个机型各一个）。只要勾了任意一个，就只编译勾中的机型，`device` 单选被忽略；一个都不勾才按 `device` 走。默认同时最多 8 个并发（每个任务使用独立 runner，公开仓库并发额度足够）。
+- **勾选多个机型**：`Run workflow` 表单里的 `☑ ...` 勾选框可任意多选（25 个机型各一个）。只要勾了任意一个，就只编译勾中的机型，`device` 单选被忽略；一个都不勾才按 `device` 走。默认同时最多 8 个并发（每个任务使用独立 runner，公开仓库并发额度足够）。
 - `device`：机型单选；`all` 表示全部（全部勾选框均未勾选时生效）
 - `upstream_ref`：上游分支，可选 `next`（默认）/ `master`（停更分支，仅用于复现旧固件）
 - `plugins`：可选插件（`none` / `common` / `all` / 空格分隔的包名）

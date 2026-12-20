@@ -31,16 +31,26 @@ on:
           - zte_g7615av5
           - star_sg350h
           - zte_g7615
+          - zte_g7615a
+          - zte_g7611v2
+          - zte_hx5_fm1pro
           - zte_f7005mv3
           - zte_f7005tv3
           - zte_f7015tv3
           - zte_f7015uv3b
+          - zte_f7015mv3
           - zte_f7615uv3b
+          - zte_f7615mv3
+          - zte_f7615mv30
           - zte_g7615v2
           - zte_g7715v5
           - cmdc_hx5-9salite
           - skyworth_sk-d840n
+          - skyworth_sk-d841n
+          - skyworth_sk-d847n
           - skyworth_sk-d849n-cu
+          - star_sg651h
+          - star_sg659hz
           - zte_zxslc-sr1010
           - zte_zxslc-sr1010-max
       # 多选机型：勾选任意一项即按勾选列表构建（忽略上面的 device 单选）；
@@ -118,6 +128,56 @@ on:
         type: boolean
       sel_skyworth_sk_d849n_cu:
         description: "☑ Skyworth SK-D849N CU"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7611v2:
+        description: "☑ ZTE ZXHN G7611V2"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_g7615a:
+        description: "☑ ZTE ZXHN G7615A"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_hx5_fm1pro:
+        description: "☑ ZTE ZXHN HX5-FM1Pro"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7015mv3:
+        description: "☑ ZTE ZXHN F7015MV3"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7615mv3:
+        description: "☑ ZTE ZXHN F7615MV3"
+        required: false
+        default: false
+        type: boolean
+      sel_zte_f7615mv30:
+        description: "☑ ZTE ZXHN F7615MV30"
+        required: false
+        default: false
+        type: boolean
+      sel_star_sg651h:
+        description: "☑ STAR SG651H"
+        required: false
+        default: false
+        type: boolean
+      sel_star_sg659hz:
+        description: "☑ STAR SG659HZ"
+        required: false
+        default: false
+        type: boolean
+      sel_skyworth_sk_d841n:
+        description: "☑ Skyworth SK-D841N"
+        required: false
+        default: false
+        type: boolean
+      sel_skyworth_sk_d847n:
+        description: "☑ Skyworth SK-D847N"
         required: false
         default: false
         type: boolean
@@ -218,7 +278,17 @@ jobs:
             {"key":"zte_g7715v5","name":"ZTE ZXHN G7715V5","profile":"zte_g7715v5"},
             {"key":"cmdc_hx5-9salite","name":"CMDC HX5-9saLite","profile":"cmdc_hx5-9salite"},
             {"key":"skyworth_sk-d840n","name":"Skyworth SK-D840N","profile":"skyworth_sk-d840n"},
-            {"key":"skyworth_sk-d849n-cu","name":"Skyworth SK-D849N CU","profile":"skyworth_sk-d849n-cu"}
+            {"key":"skyworth_sk-d849n-cu","name":"Skyworth SK-D849N CU","profile":"skyworth_sk-d849n-cu"},
+            {"key":"zte_g7611v2","name":"ZTE ZXHN G7611V2","profile":"zte_g7611v2"},
+            {"key":"zte_g7615a","name":"ZTE ZXHN G7615A","profile":"zte_g7615a"},
+            {"key":"zte_hx5_fm1pro","name":"ZTE ZXHN HX5-FM1Pro","profile":"zte_hx5_fm1pro"},
+            {"key":"zte_f7015mv3","name":"ZTE ZXHN F7015MV3","profile":"zte_f7015mv3"},
+            {"key":"zte_f7615mv3","name":"ZTE ZXHN F7615MV3","profile":"zte_f7615mv3"},
+            {"key":"zte_f7615mv30","name":"ZTE ZXHN F7615MV30","profile":"zte_f7615mv30"},
+            {"key":"star_sg651h","name":"STAR SG651H","profile":"star_sg651h"},
+            {"key":"star_sg659hz","name":"STAR SG659HZ","profile":"star_sg659hz"},
+            {"key":"skyworth_sk-d841n","name":"Skyworth SK-D841N","profile":"skyworth_sk-d841n"},
+            {"key":"skyworth_sk-d847n","name":"Skyworth SK-D847N","profile":"skyworth_sk-d847n"}
           ]'
           # 勾选框（sel_*）优先：勾了任意一个就只编译勾中的机型；
           # 一个都没勾才回退到 device 单选（定时任务无 inputs，走 all）。

@@ -58,11 +58,36 @@ NAND_UBI_PROFILES = {
     "zte_g7615v2": "zx279133-zte-g7615v2.dts",
     "zte_g7715v5": "zx279133-zte-g7715v5.dts",
     "skyworth_sk-d849n-cu": "zx279133-skyworth-d849n-cu.dts",
+    # Upstream 12-19/12-20 device sync
+    "zte_f7015mv3": "zx279133-zte-f7015mv3.dts",
+    "zte_f7615mv3": "zx279133-zte-f7615mv3.dts",
+    "zte_f7615mv30": "zx279133-zte-f7615mv30.dts",
 }
+
+# ZX279132 single-UBI profiles (kernel @0x1700000 + shared ubi @0x3f00000).
+ZX279132_UBI_PROFILES = {
+    "zte_hx5_fm1pro": "zx279132-zte-hx5-fm1pro.dts",
+}
+
+# ZX279132 Syzygy dual-UBI profiles (rootfs + rootfs_data -> one 193 MiB ubi).
+SYZYGY_132_PROFILES = {
+    "zte_g7615": "zx279132-zte-g7615.dts",
+    "zte_g7615a": "zx279132-zte-g7615a.dts",
+}
+
+# ZX279133 G7611V2 stock layout: all partitions read-only, kernel1 + kernel2 +
+# osgi1/2 + plugin_data; BootWeb layout = keep kernel1, append ubi @0x04700000.
+G7611V2_DTS = "zx279133-zte-g7611v2.dts"
 
 # Profiles whose DTS uses an mtd-concat of two partition spans.
 CONCAT_PROFILES = {
     "star_sg350h": "zx279133-star-sg350h.dts",
+}
+
+# DTS files whose ubi node is read-only / lacks linux,ubi upstream and must be
+# made writable (BootWeb sysupgrade writes the kernel/rootfs volumes).
+UBI_WRITABLE_DTS = {
+    "zx279133-zte-f7615mv3.dts",
 }
 
 # Partitions that fall inside the BootWeb UBI region and must be dropped.
@@ -71,20 +96,28 @@ DROP_PARTITIONS = {
     "zx279133-zte-f7015uv3b.dts": ["bbt_reserved"],
     "zx279133-zte-f7615uv3b.dts": ["bbt_reserved"],
     "zx279133-zte-g7615v2.dts": ["bbt_reserved"],
+    "zx279133-zte-f7015mv3.dts": ["bbt_reserved"],
+    "zx279133-zte-f7615mv3.dts": ["bbt_reserved"],
+    "zx279132-zte-hx5-fm1pro.dts": ["bbt_reserved"],
 }
 
 # Profiles kept on the stock ZWRT layout (still built, just not BootWeb-adapted):
 #   * zte_zxslc-sr1010 / -max : 128 MiB SPI-NAND, smaller than BootWeb's
 #     ZX279133 185 MiB UBI region (0x04700000..0x10000000).
-#   * cmdc_hx5-9salite / skyworth_sk-d840n : SG350H-style zxboot layout whose
-#     "others"/"parameter tags" live at 0x04200000/0x04800000, i.e. inside
-#     BootWeb-133's UBI region; BootWeb has no matching layout for them yet.
-STOCK_PROFILES = [
-    "zte_zxslc-sr1010",
-    "zte_zxslc-sr1010-max",
-    "cmdc_hx5-9salite",
-    "skyworth_sk-d840n",
-]
+#   * cmdc_hx5-9salite / skyworth_sk-d840n / skyworth_sk-d841n /
+#     skyworth_sk-d847n / star_sg651h / star_sg659hz : zxboot-ubi layouts whose
+#     "others"/"parameter tags"/"wlan" live inside BootWeb-133's UBI region
+#     (0x04700000..0x10000000); BootWeb has no matching layout for them yet.
+STOCK_PROFILES = {
+    "zte_zxslc-sr1010": "zx279133-sr1010.dts",
+    "zte_zxslc-sr1010-max": "zx279133-sr1010-max.dts",
+    "cmdc_hx5-9salite": "zx279133-cmdc-hx5-9salite.dts",
+    "skyworth_sk-d840n": "zx279133-skyworth-sk-d840n.dts",
+    "skyworth_sk-d841n": "zx279133-skyworth-sk-d841n.dts",
+    "skyworth_sk-d847n": "zx279133-skyworth-sk-d847n.dts",
+    "star_sg651h": "zx279133-star-sg651h.dts",
+    "star_sg659hz": "zx279133-star-sg659hz.dts",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -183,12 +216,38 @@ def find_node_block(text, name_re):
     return None
 
 
-def adapt_nand_ubi(text, fname):
-    """ZX279133 single-UBI boards: move ubi to 0x04700000 / 185 MiB."""
-    text, n = set_label_reg(text, "ubi", "%s %s" % (UBI_133_START, UBI_133_SIZE),
-                            new_addr="4700000")
+def mark_ubi_writable(text, fname):
+    """Drop read-only; and add compatible = "linux,ubi"; on the ubi node."""
+    needle = 'label = "ubi";'
+    hit = 0
+    out = []
+    pos = 0
+    for m in PART_RE.finditer(text):
+        body = m.group("body")
+        if needle not in body:
+            continue
+        new = re.sub(r"\n[ \t]*read-only;", "", body)
+        if "compatible" not in new:
+            new = re.sub(r'(\n([ \t]*)label = "ubi";)',
+                         r'\n\2compatible = "linux,ubi";\1', new, count=1)
+        out.append(text[pos:m.start("body")])
+        out.append(new)
+        pos = m.end("body")
+        hit += 1
+    out.append(text[pos:])
+    if hit != 1:
+        raise RuntimeError("%s: expected 1 ubi partition, found %d" % (fname, hit))
+    return "".join(out)
+
+
+def adapt_nand_ubi(text, fname, start=UBI_133_START, size=UBI_133_SIZE,
+                   addr="4700000"):
+    """Single-UBI boards: move ubi to the BootWeb region."""
+    text, n = set_label_reg(text, "ubi", "%s %s" % (start, size), new_addr=addr)
     if n != 1:
         raise RuntimeError("%s: expected 1 ubi partition, found %d" % (fname, n))
+    if fname in UBI_WRITABLE_DTS:
+        text = mark_ubi_writable(text, fname)
     for label in DROP_PARTITIONS.get(fname, []):
         text, n = delete_partition(text, label)
         if n == 0:
@@ -252,6 +311,31 @@ def adapt_g7615(text, fname):
     )
     after = text[m.end():].lstrip("\n")
     return text[:m.end()] + "\n\n" + node + "\n" + after
+
+
+def adapt_g7611v2(text, fname):
+    """ZX279133 G7611V2 stock layout: keep kernel1, append BootWeb ubi."""
+    for label in ("kernel2", "osgi1", "osgi2", "plugin_data", "bbt_reserved"):
+        text, n = delete_partition(text, label)
+        if n != 1:
+            raise RuntimeError("%s: expected 1 %s partition, found %d"
+                               % (fname, label, n))
+    m = None
+    for cand in PART_RE.finditer(text):
+        if 'label = "kernel1";' in cand.group("body"):
+            m = cand
+            break
+    if not m:
+        raise RuntimeError("%s: kernel1 partition not found" % fname)
+    indent = re.match(r"[ \t]*", m.group("pre")).group(0)
+    node = (
+        "\n\n" + indent + "partition@4700000 {\n"
+        + indent + "\tcompatible = \"linux,ubi\";\n"
+        + indent + "\tlabel = \"ubi\";\n"
+        + indent + "\treg = <%s %s>;\n" % (UBI_133_START, UBI_133_SIZE)
+        + indent + "};"
+    )
+    return text[:m.end()] + node + text[m.end():]
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +507,70 @@ def patch_pon_onus(path):
     return "patched"
 
 
+G7615A_DEVICE_NEW = """define Device/zte_g7615a
+  $(Device/zte-xgpon-onu-nand-ubi)
+  DEVICE_VENDOR := ZTE
+  DEVICE_MODEL := ZXHN G7615A
+  DEVICE_DTS := zx279132-zte-g7615a
+  DEVICE_DTS_CONFIG := conf@132SG
+  KERNEL_SIZE := 12288k
+  KERNEL_INITRAMFS = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb with-initrd
+  KERNEL = kernel-bin | gzip | fit-64bit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+  DEVICE_PACKAGES += \\
+\tkmod-leds-zx279133-sr \\
+\tkmod-mt7915e \\
+\tkmod-mt7916-firmware \\
+\twpad-openssl \\
+\tzte-wlan-caldata \\
+\tzte-meshd \\
+\tluci-app-zte-mesh
+  # [BootWeb] sysupgrade-tar (SquashFS root) instead of Syzygy ubinize-rootfs-tar;
+  # BootWeb owns one 193 MiB UBI region @ 0x03f00000 (no dual-UBI rootfs_data).
+  SUPPORTED_DEVICES := zte,g7615a zte,zxhn-g7615a
+endef"""
+
+
+def patch_g7615a_mk(path):
+    src = open(path, encoding="utf-8").read()
+    if "[BootWeb]" in src:
+        return "already adapted"
+    m = re.search(r"define Device/zte_g7615a\n.*?\nendef", src, re.S)
+    if not m:
+        raise RuntimeError("%s: Device/zte_g7615a block not found" % path)
+    src = src[:m.start()] + G7615A_DEVICE_NEW + src[m.end():]
+    open(path, "w", encoding="utf-8", newline="\n").write(src)
+    return "patched"
+
+
+def enable_sysupgrade_images(path, profile):
+    """Drop the upstream IMAGES := / ARTIFACTS := gate so sysupgrade.bin builds."""
+    src = open(path, encoding="utf-8").read()
+    if "# [BootWeb] persistent sysupgrade" in src:
+        return "already adapted"
+    new, n = re.subn(r"(?m)^[ \t]*(?:IMAGES|ARTIFACTS)[ \t]*:=[ \t]*\n", "", src)
+    if n == 0:
+        return "no IMAGES/ARTIFACTS gate"
+    hdr = "define Device/%s\n" % profile
+    if hdr not in new:
+        raise RuntimeError("%s: %s not found" % (path, hdr.strip()))
+    new = new.replace(
+        hdr,
+        hdr + "  # [BootWeb] persistent sysupgrade enabled (BootWeb writes UBI volumes)\n",
+        1)
+    open(path, "w", encoding="utf-8", newline="\n").write(new)
+    return "patched"
+
+
+def _find_function(src, sig):
+    fi = src.find(sig)
+    if fi < 0:
+        raise RuntimeError("platform.sh: %s not found" % sig.strip())
+    end = src.find("\n}\n", fi)
+    if end < 0:
+        end = len(src)
+    return fi, end
+
+
 def patch_platform_sh(path):
     src = open(path, encoding="utf-8").read()
     if "zte_bootweb_do_upgrade" in src:
@@ -443,6 +591,18 @@ def patch_platform_sh(path):
     # Insert the later (platform_do_upgrade) hook first to keep offsets valid.
     src = src[:second] + UPGRADE_HOOK + src[second + len(marker):]
     src = src[:first] + CHECK_HOOK + src[first + len(marker):]
+
+    # Make sure both hooks really landed inside the two upgrade functions
+    # (upstream may add other "rootfs_data" lookups in helper functions).
+    fi, end = _find_function(src, "platform_check_image() {")
+    pos = src.find('zte_bootweb_check_image "$1"')
+    if not (fi < pos < end):
+        raise RuntimeError("platform.sh: check hook not inside platform_check_image")
+    fi, end = _find_function(src, "platform_do_upgrade() {")
+    pos = src.find('zte_bootweb_do_upgrade "$1"')
+    if not (fi < pos < end):
+        raise RuntimeError("platform.sh: upgrade hook not inside platform_do_upgrade")
+
     open(path, "w", encoding="utf-8", newline="\n").write(src)
     return "patched"
 
@@ -517,6 +677,40 @@ def verify_dts(path, expect_ubi_start, expect_ubi_size, concat=False, concat_hal
             raise RuntimeError("%s: ubi partition exceeds 256 MiB" % path)
 
 
+def check_upstream_structure(src):
+    """Fail early with a clear message if upstream renamed/removed anchors."""
+    dts_dir = os.path.join(src, "target/linux/zte/files/arch/arm64/boot/dts/zte")
+    expected = set(
+        list(NAND_UBI_PROFILES.values()) + list(ZX279132_UBI_PROFILES.values())
+        + list(SYZYGY_132_PROFILES.values()) + list(CONCAT_PROFILES.values())
+        + [G7611V2_DTS] + list(STOCK_PROFILES.values()))
+    missing = [f for f in sorted(expected)
+               if not os.path.isfile(os.path.join(dts_dir, f))]
+    if missing:
+        raise RuntimeError("upstream DTS missing: %s" % ", ".join(missing))
+
+    pon = os.path.join(src, "target/linux/zte/image/pon-onus.mk")
+    mk_text = open(pon, encoding="utf-8").read()
+    for dev in ("zte-xgpon-onu", "zte-xgpon-onu-nand-ubi",
+                "zte-xgpon-onu-zxboot-ubi", "zte-zx279132-onu-syzygy",
+                "zte_g7615"):
+        if ("define Device/%s\n" % dev) not in mk_text:
+            raise RuntimeError("pon-onus.mk: Device/%s missing" % dev)
+    if "BootWeb: single 193 MiB UBI" not in mk_text:
+        if OLD_ZXBOOT_KERNEL not in mk_text:
+            raise RuntimeError("pon-onus.mk: expected zxboot-ubi KERNEL line not found")
+
+    comm = os.path.join(src, "target/linux/zte/image/boards/community")
+    for name, dev in (("zte_g7615a.mk", "zte_g7615a"),
+                      ("zte_g7611v2.mk", "zte_g7611v2"),
+                      ("zte_f7615mv3.mk", "zte_f7615mv3")):
+        p = os.path.join(comm, name)
+        if not os.path.isfile(p):
+            raise RuntimeError("upstream board mk missing: %s" % name)
+        if ("define Device/%s\n" % dev) not in open(p, encoding="utf-8").read():
+            raise RuntimeError("%s: define Device/%s missing" % (name, dev))
+
+
 def main():
     if len(sys.argv) != 2:
         print("Usage: bootweb-adapt.py <openwrt-source-dir>", file=sys.stderr)
@@ -525,6 +719,11 @@ def main():
     dts_dir = os.path.join(src, "target/linux/zte/files/arch/arm64/boot/dts/zte")
     if not os.path.isdir(dts_dir):
         print("DTS directory not found: %s" % dts_dir, file=sys.stderr)
+        return 1
+    try:
+        check_upstream_structure(src)
+    except RuntimeError as e:
+        print("BootWeb adaptation failed: %s" % e, file=sys.stderr)
         return 1
 
     changed = []
@@ -540,6 +739,19 @@ def main():
             changed.append(fname)
             print("  + %s -> ubi %s + %s" % (fname, UBI_133_START, UBI_133_SIZE))
         verify_dts(path, int(UBI_133_START, 16), int(UBI_133_SIZE, 16))
+
+    for prof, fname in ZX279132_UBI_PROFILES.items():
+        path = os.path.join(dts_dir, fname)
+        text = open(path, encoding="utf-8").read()
+        if "/* [BootWeb]" in text:
+            print("  = %s already adapted" % fname)
+        else:
+            new = adapt_nand_ubi(text, fname, UBI_132_START, UBI_132_SIZE, "3f00000")
+            new = "/* [BootWeb] flash layout adapted by lu-1991/ZWRT-BootWeb-CI */\n" + new
+            open(path, "w", encoding="utf-8", newline="\n").write(new)
+            changed.append(fname)
+            print("  + %s -> ubi %s + %s" % (fname, UBI_132_START, UBI_132_SIZE))
+        verify_dts(path, int(UBI_132_START, 16), int(UBI_132_SIZE, 16))
 
     for prof, fname in CONCAT_PROFILES.items():
         path = os.path.join(dts_dir, fname)
@@ -566,19 +778,39 @@ def main():
             verify_dts(path, int(UBI_133_START, 16), int(UBI_133_SIZE, 16),
                        concat=True, concat_half=int(UBI_133_HALF, 16))
 
-    # G7615 (ZX279132 Syzygy dual-UBI -> single UBI)
-    fname = "zx279132-zte-g7615.dts"
-    path = os.path.join(dts_dir, fname)
+    # ZX279132 Syzygy dual-UBI profiles (G7615, G7615A) -> single UBI
+    for prof, fname in SYZYGY_132_PROFILES.items():
+        path = os.path.join(dts_dir, fname)
+        text = open(path, encoding="utf-8").read()
+        if "/* [BootWeb]" in text:
+            print("  = %s already adapted" % fname)
+        else:
+            new = adapt_g7615(text, fname)
+            new = "/* [BootWeb] flash layout adapted by lu-1991/ZWRT-BootWeb-CI */\n" + new
+            open(path, "w", encoding="utf-8", newline="\n").write(new)
+            changed.append(fname)
+            print("  + %s -> ubi %s + %s" % (fname, UBI_132_START, UBI_132_SIZE))
+        verify_dts(path, int(UBI_132_START, 16), int(UBI_132_SIZE, 16))
+
+    # ZX279133 G7611V2 (stock kernel1/kernel2/osgi/plugin layout -> BootWeb ubi)
+    path = os.path.join(dts_dir, G7611V2_DTS)
     text = open(path, encoding="utf-8").read()
     if "/* [BootWeb]" in text:
-        print("  = %s already adapted" % fname)
+        print("  = %s already adapted" % G7611V2_DTS)
     else:
-        new = adapt_g7615(text, fname)
+        new = adapt_g7611v2(text, G7611V2_DTS)
         new = "/* [BootWeb] flash layout adapted by lu-1991/ZWRT-BootWeb-CI */\n" + new
         open(path, "w", encoding="utf-8", newline="\n").write(new)
-        changed.append(fname)
-        print("  + %s -> ubi %s + %s" % (fname, UBI_132_START, UBI_132_SIZE))
-    verify_dts(path, int(UBI_132_START, 16), int(UBI_132_SIZE, 16))
+        changed.append(G7611V2_DTS)
+        print("  + %s -> ubi %s + %s" % (G7611V2_DTS, UBI_133_START, UBI_133_SIZE))
+    verify_dts(path, int(UBI_133_START, 16), int(UBI_133_SIZE, 16))
+
+    comm = os.path.join(src, "target/linux/zte/image/boards/community")
+    print("  zte_g7615a.mk: %s" % patch_g7615a_mk(os.path.join(comm, "zte_g7615a.mk")))
+    print("  zte_g7611v2.mk: %s" % enable_sysupgrade_images(
+        os.path.join(comm, "zte_g7611v2.mk"), "zte_g7611v2"))
+    print("  zte_f7615mv3.mk: %s" % enable_sysupgrade_images(
+        os.path.join(comm, "zte_f7615mv3.mk"), "zte_f7615mv3"))
 
     pon = os.path.join(src, "target/linux/zte/image/pon-onus.mk")
     print("  pon-onus.mk: %s" % patch_pon_onus(pon))
